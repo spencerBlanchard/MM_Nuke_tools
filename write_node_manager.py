@@ -65,7 +65,7 @@ class DiscordSettingsDialog(QtWidgets.QDialog):
         layout.addWidget(show_url)
         note = QtWidgets.QLabel("Click Save to apply these settings to all projects on this computer.\n"
                                 "The URL is stored in a local settings file. No @mentions are sent.\n"
-                                "Failure notifications include the last lines of the render log.")
+                                "Notifications include shot results and brief error summaries.")
         note.setWordWrap(True)
         layout.addWidget(note)
         self.test_status = QtWidgets.QLabel()
@@ -147,10 +147,6 @@ if ($queue.notify_enabled) {
     } catch { Write-Host 'Warning: Discord settings could not be read. Rendering will continue.' }
 }
 $started = Get-Date
-$completed = 0
-$failedJob = $null
-$errorSummary = ''
-$jobLog = ''
 
 function Send-RenderNotification([string]$message) {
     if (!$queue.notify_enabled -or !$settings -or !$settings.enabled -or !$settings.webhook_url) { return }
@@ -189,74 +185,135 @@ function Send-RenderReport([string]$report) {
     }
 }
 
+function Get-Percent([double]$done, [double]$total) {
+    if ($total -le 0) { return 0 }
+    if ($done -ge $total) { return 100 }
+    return [int][Math]::Min(99, [Math]::Round(100.0 * $done / $total))
+}
+
+function Update-RenderTitle([long]$done, [long]$skipped) {
+    $seconds = ((Get-Date) - $started).TotalSeconds
+    $remaining = [Math]::Max(0, $totalFrames - $done - $skipped)
+    if ($done -le 0 -or $seconds -le 0) {
+        $title = $renderTitle + ' in progress... - ETA estimating...'
+    } else {
+        $estimate = [Math]::Ceiling($remaining * $seconds / $done)
+        $finish = (Get-Date).AddSeconds($estimate).ToString('h:mm tt')
+        $hours = [Math]::Floor($estimate / 3600)
+        $minutes = [Math]::Floor(($estimate % 3600) / 60)
+        $secs = $estimate % 60
+        $duration = '{0:00}:{1:00}:{2:00}' -f $hours, $minutes, $secs
+        $title = $renderTitle + ' in progress... - ETA ' + $finish + ' (~' + $duration + ' remaining)'
+    }
+    try { $Host.UI.RawUI.WindowTitle = $title } catch { }
+}
+
+$jobs = @($queue.jobs)
+$totalShots = $jobs.Count
+[long]$totalFrames = 0
+foreach ($job in $jobs) { $totalFrames += [long]$job.last - [long]$job.first + 1 }
+[long]$renderedFrames = 0
+[long]$skippedFrames = 0
+$results = @()
+$fatalError = ''
 Write-Host 'Rendering at full resolution. You may close Nuke; keep this console open.'
+Write-Host 'Failed shots will be skipped; the queue will continue with the next shot.'
 Write-Host ('Logs: ' + $queue.log_directory)
+Update-RenderTitle 0 0
 try {
-    foreach ($job in $queue.jobs) {
-        $failedJob = $job
-        $shotNumber = $completed + 1
-        $totalShots = @($queue.jobs).Count
-        $jobLog = Join-Path $queue.log_directory ('job_{0:D3}.log' -f ($completed + 1))
-        Write-Host ('Rendering job {0} of {1}: {2} ({3}-{4})' -f ($completed + 1), @($queue.jobs).Count, $job.name, $job.first, $job.last)
-        $renderArgs = @('--indie', '-f', '-X', [string]$job.name, '-F', ('{0}-{1}' -f $job.first, $job.last), [string]$queue.script_path)
-        $LASTEXITCODE = 0
-        # Log original Nuke output, then decorate progress for the console.
-        & $queue.executable @renderArgs 2>&1 | Tee-Object -FilePath $jobLog | ForEach-Object {
-            $line = $_.ToString()
-            if ($line -match '^\s*Frame\s+[-+]?\d+\s+\((\d+)\s+of\s+(\d+)\)\s*$') {
-                'Frame {0} of {1} --- Shot {2} of {3}' -f $Matches[1], $Matches[2], $shotNumber, $totalShots
-            } else {
-                $_
+    for ($jobIndex = 0; $jobIndex -lt $totalShots; $jobIndex++) {
+        $job = $jobs[$jobIndex]
+        $shotNumber = $jobIndex + 1
+        [long]$jobFrames = [long]$job.last - [long]$job.first + 1
+        [long]$currentFrames = 0
+        $jobLog = Join-Path $queue.log_directory ('job_{0:D3}.log' -f $shotNumber)
+        $errorSummary = ''
+        $renderExitCode = -1
+        Write-Host ('Rendering shot {0} of {1}: {2} ({3}-{4})' -f $shotNumber, $totalShots, (Get-JobLabel $job), $job.first, $job.last)
+        try {
+            $renderArgs = @('--indie', '-f', '-X', [string]$job.name, '-F', ('{0}-{1}' -f $job.first, $job.last), [string]$queue.script_path)
+            $LASTEXITCODE = 0
+            # Preserve the raw log; only the displayed progress is reformatted.
+            & $queue.executable @renderArgs 2>&1 | Tee-Object -FilePath $jobLog | ForEach-Object {
+                $line = $_.ToString()
+                if ($line -match '^\s*Frame\s+[-+]?\d+\s+\((\d+)\s+of\s+(\d+)\)\s*$') {
+                    $frameNumber = [long]$Matches[1]
+                    $frameTotal = [long]$Matches[2]
+                    $currentFrames = [Math]::Max($currentFrames, [Math]::Min($jobFrames, $frameNumber))
+                    $shotPercent = Get-Percent $frameNumber $frameTotal
+                    $allPercent = Get-Percent ($renderedFrames + $currentFrames) $totalFrames
+                    'Frame {0} of {1} ({2}% complete)' -f $frameNumber, $frameTotal, $shotPercent
+                    'Shot {0} of {1} ({2}% of all frames complete)' -f $shotNumber, $totalShots, $allPercent
+                    Update-RenderTitle ($renderedFrames + $currentFrames) $skippedFrames
+                } else { $_ }
             }
+            $renderExitCode = $LASTEXITCODE
+            if ($renderExitCode -ne 0) { $errorSummary = 'Nuke exit code: ' + $renderExitCode }
+        } catch {
+            $errorSummary = 'Unable to run render: ' + $_.Exception.Message
         }
-        $renderExitCode = $LASTEXITCODE
-        if ($renderExitCode -ne 0) {
-            $errorSummary = 'Nuke exit code: ' + $renderExitCode
-            break
+        if ($renderExitCode -eq 0 -and !$errorSummary) {
+            $renderedFrames += $jobFrames
+            $results += [pscustomobject]@{job=$job; status='completed'; error=''; log=$jobLog; tail=''}
+            Write-Host ('Shot {0} completed.' -f $shotNumber)
+        } else {
+            # Count progress reported before the failure, but never treat the
+            # failed movie as a successful delivery. Unrendered frames stay out
+            # of the completion percentage and out of the remaining ETA work.
+            $renderedFrames += $currentFrames
+            $skippedFrames += $jobFrames - $currentFrames
+            $tail = ''
+            try { if (Test-Path -LiteralPath $jobLog) { $tail = (Get-Content -LiteralPath $jobLog -Tail 14) -join "`n" } } catch { }
+            if ($tail.Length -gt 900) { $tail = $tail.Substring($tail.Length - 900) }
+            $results += [pscustomobject]@{job=$job; status='failed'; error=$errorSummary; log=$jobLog; tail=$tail}
+            Write-Host ('Shot {0} FAILED: {1}. Continuing to the next shot.' -f $shotNumber, $errorSummary)
         }
-        $completed++
-        $failedJob = $null
+        Update-RenderTitle $renderedFrames $skippedFrames
     }
 } catch {
-    $errorSummary = 'Unable to run render: ' + $_.Exception.Message
+    $fatalError = 'Queue error: ' + $_.Exception.Message
 }
 $elapsed = ((Get-Date) - $started).ToString('hh\:mm\:ss')
 $scriptName = [System.IO.Path]::GetFileName($queue.script_path)
-$completedLines = @()
-$failedLines = @()
-$notStartedLines = @()
-for ($index = 0; $index -lt @($queue.jobs).Count; $index++) {
-    $label = '- ' + (Get-JobLabel $queue.jobs[$index])
-    if ($index -lt $completed) {
-        $completedLines += $label
-    } elseif ($failedJob -and $index -eq $completed) {
-        $failedLines += $label
-    } else {
-        $notStartedLines += $label
-    }
-}
-$shotReport = "`nCOMPLETED ($($completedLines.Count)) - Nuke reported success:`n"
-if ($completedLines.Count) { $shotReport += $completedLines -join "`n" } else { $shotReport += '(none)' }
-$shotReport += "`n`nFAILED ($($failedLines.Count)) - render again after fixing the error:`n"
-if ($failedLines.Count) { $shotReport += $failedLines -join "`n" } else { $shotReport += '(none)' }
-$shotReport += "`n`nNOT STARTED ($($notStartedLines.Count)) - still need rendering:`n"
-if ($notStartedLines.Count) { $shotReport += $notStartedLines -join "`n" } else { $shotReport += '(none)' }
-if ($failedJob -or $errorSummary) {
+$completedResults = @($results | Where-Object { $_.status -eq 'completed' })
+$failedResults = @($results | Where-Object { $_.status -eq 'failed' })
+$notStarted = @()
+for ($index = $results.Count; $index -lt $totalShots; $index++) { $notStarted += $jobs[$index] }
+$hasFailures = $failedResults.Count -gt 0 -or $notStarted.Count -gt 0 -or $fatalError
+if ($hasFailures) {
     try { $Host.UI.RawUI.WindowTitle = 'RENDERS FAILED ' + $renderTitle } catch { }
-    $tail = ''
-    if ($jobLog -and (Test-Path -LiteralPath $jobLog)) {
-        $tail = (Get-Content -LiteralPath $jobLog -Tail 14) -join "`n"
-    }
-    if ($tail.Length -gt 1100) { $tail = $tail.Substring($tail.Length - 1100) }
-    $message = "Render FAILED: $scriptName`nCompleted: $completed / $(@($queue.jobs).Count)`nElapsed: $elapsed`n$errorSummary`n$shotReport`n`nERROR LOG (last lines):`n$tail"
-    Write-Host 'Render failed. Remaining jobs were not started.'
-    Send-RenderReport $message
-    exit 1
+    $heading = 'Render queue FINISHED WITH ERRORS: '
+} else {
+    try { $Host.UI.RawUI.WindowTitle = 'RENDERS COMPLETE ' + $renderTitle } catch { }
+    $heading = 'Render FINISHED: '
 }
-Write-Host 'All queued renders finished.'
-try { $Host.UI.RawUI.WindowTitle = 'RENDERS COMPLETE ' + $renderTitle } catch { }
-$message = "Render FINISHED: $scriptName`nCompleted: $completed / $(@($queue.jobs).Count)`nElapsed: $elapsed`n$shotReport"
-Send-RenderReport $message
+$report = $heading + $scriptName + "`nElapsed: $elapsed`n"
+$report += 'Successful shots: ' + $completedResults.Count + ' / ' + $totalShots + "`n"
+$report += 'Frame progress reported: ' + $renderedFrames + ' / ' + $totalFrames + ' (' + (Get-Percent $renderedFrames $totalFrames) + "%)`n"
+$report += "A failed shot may contain partial frames but its output still needs re-rendering.`n"
+if ($fatalError) { $report += "$fatalError`n" }
+$report += "`nCOMPLETED ($($completedResults.Count)) - Nuke reported success:`n"
+if ($completedResults.Count) {
+    foreach ($result in $completedResults) { $report += '- ' + (Get-JobLabel $result.job) + "`n" }
+} else { $report += "(none)`n" }
+if ($failedResults.Count) {
+    $report += "`n❌FAILED ($($failedResults.Count))❌ - render again after fixing the error:`n"
+    foreach ($result in $failedResults) { $report += '- ' + (Get-JobLabel $result.job) + ' -- ' + $result.error + "`n" }
+} else { $report += "`nFAILED (0):`n(none)`n" }
+$report += "`nNOT STARTED ($($notStarted.Count)):`n"
+if ($notStarted.Count) {
+    foreach ($job in $notStarted) { $report += '- ' + (Get-JobLabel $job) + "`n" }
+} else { $report += "(none)`n" }
+$notificationReport = $report
+foreach ($result in $failedResults) {
+    $report += "`nERROR LOG: " + (Get-JobLabel $result.job) + "`n" + $result.tail + "`n"
+}
+Write-Host $report
+try {
+    [System.IO.File]::WriteAllText((Join-Path $queue.log_directory 'render_summary.txt'), $report, (New-Object System.Text.UTF8Encoding($false)))
+} catch { Write-Host 'Warning: the local summary could not be saved.' }
+Send-RenderReport $notificationReport
+if ($hasFailures) { exit 1 }
 exit 0
 '''
 
@@ -498,7 +555,7 @@ def quit_rendering_instance():
 class WriteNodeManager(QtWidgets.QDialog):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Nuke Render Panel - v29")
+        self.setWindowTitle("Nuke Render Panel - v31")
         self.setWindowFlag(QtCore.Qt.WindowType.WindowStaysOnTopHint, True)
         self.setModal(False)
         self.resize(850, 440)
@@ -533,6 +590,13 @@ class WriteNodeManager(QtWidgets.QDialog):
         enable_all.clicked.connect(lambda: self.set_all_enabled(True))
         disable_all.clicked.connect(lambda: self.set_all_enabled(False))
         top_row.addStretch()
+        self.search = QtWidgets.QLineEdit()
+        self.search.setPlaceholderText("Search shots...")
+        self.search.setClearButtonEnabled(True)
+        self.search.setMaximumWidth(280)
+        self.search.setToolTip("Filter output filenames (case insensitive). Hidden enabled Writes still render.")
+        self.search.textChanged.connect(self.apply_filter)
+        top_row.addWidget(self.search)
         top_row.addWidget(refresh, 0, QtCore.Qt.AlignmentFlag.AlignTop)
         layout.addLayout(top_row)
         self.table = QtWidgets.QTableWidget(0, 4)
@@ -720,7 +784,14 @@ class WriteNodeManager(QtWidgets.QDialog):
             self.scan_warnings.show()
 
     def row_clicked(self, row, column):
-        self.focus_write(row, column)
+        if column == 1:
+            self.focus_write(row, column)
+
+    def apply_filter(self, *args):
+        query = self.search.text().casefold()
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, 1)
+            self.table.setRowHidden(row, item is None or query not in item.text().casefold())
 
     def focus_write(self, row, column):
         item = self.table.item(row, 0)
@@ -826,7 +897,7 @@ class WriteNodeManager(QtWidgets.QDialog):
             details = traceback.format_exc()
             print(details)
             message = QtWidgets.QMessageBox(self)
-            message.setWindowTitle("Write list failed - v29")
+            message.setWindowTitle("Write list failed - v31")
             message.setIcon(QtWidgets.QMessageBox.Icon.Warning)
             message.setText("The Write list could not load.")
             message.setInformativeText(str(error))
@@ -834,6 +905,7 @@ class WriteNodeManager(QtWidgets.QDialog):
             message.exec()
         finally:
             self.table.blockSignals(False)
+            self.apply_filter()
             self.update_action_buttons()
 
     def update_action_buttons(self):
